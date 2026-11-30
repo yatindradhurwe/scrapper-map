@@ -1249,6 +1249,32 @@ class Websites(unittest.TestCase):
         self.assertEqual(rows[0]["whatsapp"], "+15125550102")
         self.assertEqual(rows[1]["phone"], "+1 512-555-9999")
 
+    def test_social_profile_scraper_and_filters(self):
+        import social_scraper
+        ig = '<meta property="og:description" content="12.4K Followers, 120 Following, 85 Posts - Best coffee in Austin">'
+        fb = '<meta property="og:description" content="Acme Cafe. 3.2K likes · 45 talking about this. Specialty espresso.">'
+        li = '<meta property="og:description" content="Acme Corp | 850 followers on LinkedIn. 50-200 employees.">'
+        rows = [{
+            "instagram": "https://instagram.com/acme",
+            "facebook": "https://facebook.com/acme",
+            "linkedin": "https://linkedin.com/company/acme",
+        }]
+        pages = {"https://instagram.com/acme": ig, "https://facebook.com/acme": fb, "https://linkedin.com/company/acme": li}
+        n = social_scraper.scrape_social_profiles(rows, fetch=pages.get)
+        self.assertEqual(n, 1)
+        self.assertEqual(rows[0]["ig_followers"], "12.4K")
+        self.assertEqual(rows[0]["ig_bio"], "Best coffee in Austin")
+        self.assertEqual(rows[0]["fb_followers"], "3.2K")
+        self.assertEqual(rows[0]["li_followers"], "850")
+        self.assertEqual(rows[0]["li_industry"], "50-200 employees")
+
+        open_cafe = {"status": "Open · Closes 6 PM", "category": "Coffee shop", "categories": "Coffee shop, Bakery"}
+        closed_cafe = {"status": "Permanently closed", "category": "Cafe", "categories": "Cafe"}
+        self.assertTrue(jobs.matches_filters(open_cafe, "active", "bakery"))
+        self.assertFalse(jobs.matches_filters(closed_cafe, "active", ""))
+        self.assertTrue(jobs.matches_filters(closed_cafe, "closed", "cafe"))
+        self.assertFalse(jobs.matches_filters(open_cafe, "all", "plumber"))
+
 
 class ApiP3(Server):
     def test_progress_json_and_docs(self):

@@ -20,7 +20,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import browser, jobs, mysql_store, ui  # noqa: E402
+import browser, jobs, mysql_store, social_scraper, ui  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):  # ✓ and accented names on a Windows cp1252 console
     try:
@@ -180,6 +180,9 @@ JOB_PROPS = {
     "browser_sites": {"type": "boolean", "description": "optional Playwright retry when HTTP finds no email or social links; adds website_fetch_status"},
     "socials": {"type": "boolean", "description": "visit each website's homepage for Instagram, Facebook, LinkedIn, "
                                                  "TikTok, YouTube, X and WhatsApp links/numbers"},
+    "scrape_socials": {"type": "boolean", "description": "fetch public profile metadata (followers, bio, industry) from Instagram, Facebook and LinkedIn URLs"},
+    "status_filter": {"type": "string", "enum": ["all", "active", "closed"], "description": "keep all places, active only (exclude permanently/temporarily closed), or closed only"},
+    "category_filter": {"type": "string", "description": "comma-separated category/tag keywords to keep (e.g. cafe, bakery)"},
     "reviews_max": {"type": "integer", "description": "0-5 reviews per place from its panel, one page load per place (headless supported)"},
     "proxies": {"type": "array", "items": {"type": "string"},
                 "description": "http(s)://[user:pass@]host:port or socks5://host:port; one per keyword in turn, "
@@ -770,7 +773,8 @@ class Handler(BaseHTTPRequestHandler):
         self.fail(401, "admin login required")
         return False
 
-    def _local_stats_and_leads(self, q="", job_id="", has_phone=False, has_whatsapp=False, has_email=False, limit=50, offset=0):
+    def _local_stats_and_leads(self, q="", job_id="", has_phone=False, has_whatsapp=False, has_email=False,
+                               status_filter="all", category="", limit=50, offset=0):
         store = self.server.store
         all_jobs = store.all()
         rows = []
@@ -780,6 +784,7 @@ class Handler(BaseHTTPRequestHandler):
             for r in store.read_rows(j["ID"]):
                 r_copy = dict(r)
                 r_copy["job_id"] = j["ID"]
+                r_copy.setdefault("business_status", r.get("status", ""))
                 rows.append(r_copy)
         stats = {
             "total_leads": len(rows),
@@ -798,7 +803,9 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if has_email and not r.get("emails"):
                 continue
-            if ql and not any(ql in (r.get(k) or "").lower() for k in ("title", "category", "address", "phone", "whatsapp", "emails")):
+            if not jobs.matches_filters(r, status_filter, category):
+                continue
+            if ql and not any(ql in (r.get(k) or "").lower() for k in ("title", "category", "categories", "address", "phone", "whatsapp", "emails")):
                 continue
             filtered.append(r)
         return stats, {"total": len(filtered), "items": filtered[offset:offset + limit], "source": "sqlite"}
@@ -866,14 +873,16 @@ class Handler(BaseHTTPRequestHandler):
             has_phone = qs.get("has_phone", ["0"])[0] == "1"
             has_whatsapp = qs.get("has_whatsapp", ["0"])[0] == "1"
             has_email = qs.get("has_email", ["0"])[0] == "1"
+            status_filter = (qs.get("status_filter", ["all"])[0] or "all").strip().lower()
+            category = (qs.get("category", [""])[0] or "").strip()
             try:
                 limit = max(1, min(200, int(qs.get("limit", ["50"])[0])))
                 offset = max(0, int(qs.get("offset", ["0"])[0]))
             except ValueError:
                 limit, offset = 50, 0
-            res = mysql.query_leads(q, job_id, has_phone, has_whatsapp, has_email, limit, offset) if mysql else None
+            res = mysql.query_leads(q, job_id, has_phone, has_whatsapp, has_email, status_filter, category, limit, offset) if mysql else None
             if res is None:
-                _, res = self._local_stats_and_leads(q, job_id, has_phone, has_whatsapp, has_email, limit, offset)
+                _, res = self._local_stats_and_leads(q, job_id, has_phone, has_whatsapp, has_email, status_filter, category, limit, offset)
             return self.reply(200, res)
         if path == "/api/v1/jobs":  # null when empty, as before: the docs' health check
             return self.reply(200, [jobs.public(j) for j in store.all()] or None)
@@ -948,6 +957,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.store.sync_all_to_mysql()
                 return self.reply(200, {"ok": ok, "mysql": mysql.status()})
             return self.reply(200, {"ok": False, "mysql": None})
+        em = re.fullmatch(r"/api/v1/jobs/([0-9a-f-]+)/enrich-socials", path)
+        if em:
+            if not self._require_admin():
+                return
+            jid = em.group(1)
+            job = self.server.store.get(jid)
+            if not job:
+                return self.fail(404, "job not found")
+            rows = self.server.store.read_rows(jid)
+            if not rows:
+                return self.reply(200, {"ok": True, "enriched": 0, "total": 0})
+            enriched = social_scraper.scrape_social_profiles(rows)
+            cols = list(rows[0].keys())
+            for f in social_scraper.SOCIAL_DATA_FIELDS:
+                if f not in cols:
+                    cols.append(f)
+            self.server.store.rewrite(jid, rows, cols)
+            return self.reply(200, {"ok": True, "enriched": enriched, "total": len(rows)})
         if path != "/api/v1/jobs":
             return self.fail(404, "not found")
         body = self.body()

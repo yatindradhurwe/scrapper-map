@@ -506,9 +506,24 @@ DASHBOARD_PAGE = """<!doctype html>
                 <input id="grid" type="number" min="1" max="10" value="1">
               </div>
             </div>
+            <div class="row-2">
+              <div class="field">
+                <label for="status-filter">Business Status</label>
+                <select id="status-filter">
+                  <option value="all">All (Active &amp; Closed)</option>
+                  <option value="active">Active Only (Exclude Closed)</option>
+                  <option value="closed">Closed Only (Perm. / Temp.)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="category-filter">Category / Tag Filter</label>
+                <input id="category-filter" placeholder="e.g. cafe, bakery, salon">
+              </div>
+            </div>
             <div class="chips">
               <label class="chip"><input type="checkbox" id="email" checked> Emails</label>
               <label class="chip"><input type="checkbox" id="socials" checked> Socials + WhatsApp</label>
+              <label class="chip"><input type="checkbox" id="scrape-socials"> Scrape IG/FB/LI Data</label>
               <label class="chip"><input type="checkbox" id="browser-sites"> Playwright sites</label>
               <label class="chip"><input type="checkbox" id="verify"> Verify emails</label>
               <label class="chip"><input type="checkbox" id="deep-scan"> Deep scan</label>
@@ -556,6 +571,12 @@ DASHBOARD_PAGE = """<!doctype html>
           <select id="filter-job" class="btn btn-sm">
             <option value="">All Jobs</option>
           </select>
+          <select id="filter-status" class="btn btn-sm">
+            <option value="all">All Statuses</option>
+            <option value="active">Active Only</option>
+            <option value="closed">Closed Only</option>
+          </select>
+          <input id="filter-category" class="btn btn-sm" placeholder="Tag / Category..." style="width:150px">
           <label class="chip"><input type="checkbox" id="f-phone"> Has Phone</label>
           <label class="chip"><input type="checkbox" id="f-wa"> Has WhatsApp</label>
           <label class="chip"><input type="checkbox" id="f-email"> Has Email</label>
@@ -748,6 +769,9 @@ DASHBOARD_PAGE = """<!doctype html>
         deep_scan: $('deep-scan').checked,
         email: $('email').checked,
         socials: $('socials').checked,
+        scrape_socials: $('scrape-socials').checked,
+        status_filter: $('status-filter').value,
+        category_filter: $('category-filter').value.trim(),
         browser_sites: $('browser-sites').checked,
         verify_emails: $('verify').checked,
         reviews_max: parseInt($('reviews-max').value || '0', 10),
@@ -866,6 +890,23 @@ DASHBOARD_PAGE = """<!doctype html>
           acts.appendChild(a);
         }}
 
+        const btnEnrich = document.createElement('button');
+        btnEnrich.className = 'btn btn-sm';
+        btnEnrich.type = 'button';
+        btnEnrich.textContent = 'Scrape IG/FB/LI';
+        btnEnrich.addEventListener('click', async () => {{
+          btnEnrich.disabled = true;
+          btnEnrich.textContent = 'Scraping...';
+          try {{
+            await api('/api/v1/jobs/' + encodeURIComponent(j.ID) + '/enrich-socials', {{method: 'POST'}});
+            loadLeads();
+          }} finally {{
+            btnEnrich.disabled = false;
+            btnEnrich.textContent = 'Scrape IG/FB/LI';
+          }}
+        }});
+        acts.appendChild(btnEnrich);
+
         const btnDel = document.createElement('button');
         btnDel.className = 'btn btn-sm btn-danger';
         btnDel.type = 'button';
@@ -889,6 +930,8 @@ DASHBOARD_PAGE = """<!doctype html>
     const params = new URLSearchParams({{
       q: q,
       job_id: jobId,
+      status_filter: $('filter-status').value,
+      category: $('filter-category').value.trim(),
       has_phone: $('f-phone').checked ? '1' : '0',
       has_whatsapp: $('f-wa').checked ? '1' : '0',
       has_email: $('f-email').checked ? '1' : '0',
@@ -920,6 +963,18 @@ DASHBOARD_PAGE = """<!doctype html>
             cat.className = 'biz-cat';
             cat.textContent = row.category;
             tdBiz.appendChild(cat);
+          }}
+          const bst = row.business_status || row.status || '';
+          if (bst) {{
+            const isClosed = /permanently closed|temporarily closed/i.test(bst);
+            const stEl = document.createElement('span');
+            stEl.className = 'biz-cat';
+            stEl.style.marginLeft = '4px';
+            stEl.style.background = isClosed ? '#fef2f2' : '#ecfdf5';
+            stEl.style.color = isClosed ? '#dc2626' : '#059669';
+            stEl.textContent = isClosed ? 'Closed' : 'Active';
+            stEl.title = bst;
+            tdBiz.appendChild(stEl);
           }}
           if (row.address) {{
             const addr = document.createElement('div');
@@ -986,8 +1041,12 @@ DASHBOARD_PAGE = """<!doctype html>
               a.href = row[s];
               a.target = '_blank';
               a.rel = 'noopener noreferrer';
-              a.textContent = s.toUpperCase().slice(0, 2);
-              a.title = row[s];
+              let label = s.toUpperCase().slice(0, 2);
+              if (s === 'instagram' && row.ig_followers) label += ' ' + row.ig_followers;
+              if (s === 'facebook' && row.fb_followers) label += ' ' + row.fb_followers;
+              if (s === 'linkedin' && row.li_followers) label += ' ' + row.li_followers;
+              a.textContent = label;
+              a.title = row[s] + (s === 'instagram' && row.ig_bio ? ' — ' + row.ig_bio : '') + (s === 'facebook' && row.fb_bio ? ' — ' + row.fb_bio : '') + (s === 'linkedin' && row.li_bio ? ' — ' + row.li_bio : '');
               socWrap.appendChild(a);
             }}
           }}
@@ -1014,9 +1073,13 @@ DASHBOARD_PAGE = """<!doctype html>
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {{ pageOffset = 0; loadLeads(); }}, 220);
   }});
-  for (const id of ['filter-job', 'f-phone', 'f-wa', 'f-email']) {{
+  for (const id of ['filter-job', 'filter-status', 'f-phone', 'f-wa', 'f-email']) {{
     $(id).addEventListener('change', () => {{ pageOffset = 0; loadLeads(); }});
   }}
+  $('filter-category').addEventListener('input', () => {{
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {{ pageOffset = 0; loadLeads(); }}, 220);
+  }});
   $('prev-page').addEventListener('click', () => {{
     pageOffset = Math.max(0, pageOffset - pageLimit);
     loadLeads();

@@ -195,6 +195,8 @@ class MySQLBridge:
                                 place_id VARCHAR(191) NOT NULL DEFAULT '',
                                 title VARCHAR(255) NOT NULL DEFAULT '',
                                 category VARCHAR(255) NOT NULL DEFAULT '',
+                                categories VARCHAR(512) NOT NULL DEFAULT '',
+                                business_status VARCHAR(128) NOT NULL DEFAULT '',
                                 phone VARCHAR(64) NOT NULL DEFAULT '',
                                 whatsapp VARCHAR(64) NOT NULL DEFAULT '',
                                 emails VARCHAR(512) NOT NULL DEFAULT '',
@@ -208,6 +210,13 @@ class MySQLBridge:
                                 tiktok VARCHAR(512) NOT NULL DEFAULT '',
                                 youtube VARCHAR(512) NOT NULL DEFAULT '',
                                 x VARCHAR(512) NOT NULL DEFAULT '',
+                                ig_followers VARCHAR(32) NOT NULL DEFAULT '',
+                                ig_bio VARCHAR(512) NOT NULL DEFAULT '',
+                                fb_followers VARCHAR(32) NOT NULL DEFAULT '',
+                                fb_bio VARCHAR(512) NOT NULL DEFAULT '',
+                                li_followers VARCHAR(32) NOT NULL DEFAULT '',
+                                li_industry VARCHAR(128) NOT NULL DEFAULT '',
+                                li_bio VARCHAR(512) NOT NULL DEFAULT '',
                                 latitude VARCHAR(32) NOT NULL DEFAULT '',
                                 longitude VARCHAR(32) NOT NULL DEFAULT '',
                                 raw_json LONGTEXT NOT NULL,
@@ -218,6 +227,21 @@ class MySQLBridge:
                             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                             """
                         )
+                        for col_def in (
+                            ("categories", "VARCHAR(512) NOT NULL DEFAULT ''"),
+                            ("business_status", "VARCHAR(128) NOT NULL DEFAULT ''"),
+                            ("ig_followers", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                            ("ig_bio", "VARCHAR(512) NOT NULL DEFAULT ''"),
+                            ("fb_followers", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                            ("fb_bio", "VARCHAR(512) NOT NULL DEFAULT ''"),
+                            ("li_followers", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                            ("li_industry", "VARCHAR(128) NOT NULL DEFAULT ''"),
+                            ("li_bio", "VARCHAR(512) NOT NULL DEFAULT ''"),
+                        ):
+                            try:
+                                cur.execute(f"ALTER TABLE leads ADD COLUMN {col_def[0]} {col_def[1]}")
+                            except Exception:
+                                pass
                         cur.execute("SELECT COUNT(*) AS cnt FROM admin_users")
                         if cur.fetchone()["cnt"] == 0:
                             cur.execute(
@@ -377,18 +401,22 @@ class MySQLBridge:
                 with c.cursor() as cur:
                     sql = """
                         INSERT INTO leads (
-                            job_id, data_id, place_id, title, category, phone, whatsapp, emails, website,
+                            job_id, data_id, place_id, title, category, categories, business_status, phone, whatsapp, emails, website,
                             address, review_rating, review_count, instagram, facebook, linkedin, tiktok,
-                            youtube, x, latitude, longitude, raw_json
+                            youtube, x, ig_followers, ig_bio, fb_followers, fb_bio, li_followers, li_industry, li_bio,
+                            latitude, longitude, raw_json
                         ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s
                         )
                         ON DUPLICATE KEY UPDATE
                             place_id = VALUES(place_id),
                             title = VALUES(title),
                             category = VALUES(category),
+                            categories = VALUES(categories),
+                            business_status = VALUES(business_status),
                             phone = VALUES(phone),
                             whatsapp = VALUES(whatsapp),
                             emails = VALUES(emails),
@@ -402,6 +430,13 @@ class MySQLBridge:
                             tiktok = VALUES(tiktok),
                             youtube = VALUES(youtube),
                             x = VALUES(x),
+                            ig_followers = VALUES(ig_followers),
+                            ig_bio = VALUES(ig_bio),
+                            fb_followers = VALUES(fb_followers),
+                            fb_bio = VALUES(fb_bio),
+                            li_followers = VALUES(li_followers),
+                            li_industry = VALUES(li_industry),
+                            li_bio = VALUES(li_bio),
                             latitude = VALUES(latitude),
                             longitude = VALUES(longitude),
                             raw_json = VALUES(raw_json)
@@ -415,6 +450,8 @@ class MySQLBridge:
                             str(r.get("place_id") or "")[:191],
                             str(r.get("title") or "")[:255],
                             str(r.get("category") or "")[:255],
+                            str(r.get("categories") or "")[:512],
+                            str(r.get("status") or "")[:128],
                             str(r.get("phone") or "")[:64],
                             str(r.get("whatsapp") or "")[:64],
                             str(r.get("emails") or "")[:512],
@@ -428,6 +465,13 @@ class MySQLBridge:
                             str(r.get("tiktok") or "")[:512],
                             str(r.get("youtube") or "")[:512],
                             str(r.get("x") or "")[:512],
+                            str(r.get("ig_followers") or "")[:32],
+                            str(r.get("ig_bio") or "")[:512],
+                            str(r.get("fb_followers") or "")[:32],
+                            str(r.get("fb_bio") or "")[:512],
+                            str(r.get("li_followers") or "")[:32],
+                            str(r.get("li_industry") or "")[:128],
+                            str(r.get("li_bio") or "")[:512],
                             str(r.get("latitude") or "")[:32],
                             str(r.get("longitude") or "")[:32],
                             json.dumps(r, ensure_ascii=False),
@@ -452,7 +496,8 @@ class MySQLBridge:
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
 
-    def query_leads(self, search="", job_id="", has_phone=False, has_whatsapp=False, has_email=False, limit=100, offset=0):
+    def query_leads(self, search="", job_id="", has_phone=False, has_whatsapp=False, has_email=False,
+                    status_filter="all", category="", limit=100, offset=0):
         if not self.connected:
             return None
         where = ["1=1"]
@@ -462,14 +507,28 @@ class MySQLBridge:
             args.append(job_id)
         if search:
             like = f"%{search}%"
-            where.append("(title LIKE %s OR category LIKE %s OR address LIKE %s OR phone LIKE %s OR whatsapp LIKE %s OR emails LIKE %s)")
-            args.extend([like, like, like, like, like, like])
+            where.append("(title LIKE %s OR category LIKE %s OR categories LIKE %s OR address LIKE %s OR phone LIKE %s OR whatsapp LIKE %s OR emails LIKE %s)")
+            args.extend([like, like, like, like, like, like, like])
         if has_phone:
             where.append("phone <> ''")
         if has_whatsapp:
             where.append("whatsapp <> ''")
         if has_email:
             where.append("emails <> ''")
+        if status_filter == "active":
+            where.append("LOWER(business_status) NOT LIKE %s AND LOWER(business_status) NOT LIKE %s")
+            args.extend(["%permanently closed%", "%temporarily closed%"])
+        elif status_filter == "closed":
+            where.append("(LOWER(business_status) LIKE %s OR LOWER(business_status) LIKE %s)")
+            args.extend(["%permanently closed%", "%temporarily closed%"])
+        if category:
+            cat_terms = [t.strip() for t in category.split(",") if t.strip()]
+            if cat_terms:
+                or_parts = []
+                for t in cat_terms:
+                    or_parts.append("(category LIKE %s OR categories LIKE %s)")
+                    args.extend([f"%{t}%", f"%{t}%"])
+                where.append("(" + " OR ".join(or_parts) + ")")
         clause = " AND ".join(where)
         c = self._conn()
         try:
@@ -478,8 +537,9 @@ class MySQLBridge:
                 total = cur.fetchone()["total"]
                 cur.execute(
                     f"""
-                    SELECT id, job_id, title, category, phone, whatsapp, emails, website, address,
-                           review_rating, review_count, instagram, facebook, linkedin, tiktok, youtube, x, created_at
+                    SELECT id, job_id, title, category, categories, business_status, phone, whatsapp, emails, website, address,
+                           review_rating, review_count, instagram, facebook, linkedin, tiktok, youtube, x,
+                           ig_followers, ig_bio, fb_followers, fb_bio, li_followers, li_industry, li_bio, created_at
                     FROM leads
                     WHERE {clause}
                     ORDER BY id DESC

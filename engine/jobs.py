@@ -15,7 +15,7 @@ import concurrent.futures, csv, html, http.client, io, ipaddress, json, math, os
 import shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 
-import browser, details, maps
+import browser, details, maps, social_scraper
 from cdp import CDPError, Page
 
 csv.field_size_limit(2 ** 31 - 1)  # a long cell (a description, a 1.x file) can pass csv's 128 KB default
@@ -135,9 +135,14 @@ def validate(body):
             "max_time": _int(body, "max_time", 600, 1, 86400, "max time"),
             "fast_mode": _bool(body, "fast_mode"), "email": _bool(body, "email"),
             "verify_emails": _bool(body, "verify_emails"), "socials": _bool(body, "socials"),
+            "scrape_socials": _bool(body, "scrape_socials"),
+            "status_filter": (body.get("status_filter") or "all").strip().lower() if isinstance(body.get("status_filter"), str) else "all",
+            "category_filter": (body.get("category_filter") or "").strip()[:300] if isinstance(body.get("category_filter"), str) else "",
             "browser_sites": _bool(body, "browser_sites"),
             "reviews_max": _int(body, "reviews_max", 0, 0, REVIEWS_MAX, "reviews_max"),
             "proxies": _proxies(body.get("proxies"))}
+    if data["status_filter"] not in ("all", "active", "closed"):
+        raise ValueError("status_filter must be all, active, or closed")
     if data["browser_sites"]:
         from website_browser import check_available
         try:
@@ -206,7 +211,10 @@ def locale(d):
 # ── Rows ──
 def fields(d):
     """A job's CSV columns: the old engine's 36, ours, then those its website pass fills."""
-    return COLUMNS + EXTRA + (SOCIALS if d.get("socials") else []) + (["email_host"] if d.get("verify_emails") else []) + (["website_fetch_status"] if d.get("browser_sites") else [])
+    return (COLUMNS + EXTRA + (SOCIALS if d.get("socials") else [])
+            + (social_scraper.SOCIAL_DATA_FIELDS if d.get("scrape_socials") else [])
+            + (["email_host"] if d.get("verify_emails") else [])
+            + (["website_fetch_status"] if d.get("browser_sites") else []))
 
 
 def to_row(place, keyword):
@@ -224,6 +232,22 @@ def to_row(place, keyword):
                        + urllib.parse.quote(row["title"], safe="")
                        + "&query_place_id=" + urllib.parse.quote(place["place_id"], safe=""))
     return row
+
+
+def matches_filters(row, status_filter="all", category_filter=""):
+    """True when a scraped place matches the job's active/closed and category/tag filters."""
+    st = (row.get("status") or "").lower()
+    is_closed = "permanently closed" in st or "temporarily closed" in st
+    if status_filter == "active" and is_closed:
+        return False
+    if status_filter == "closed" and not is_closed:
+        return False
+    if category_filter:
+        terms = [t.strip().lower() for t in category_filter.split(",") if t.strip()]
+        cats = ((row.get("category") or "") + " " + (row.get("categories") or "")).lower()
+        if terms and not any(t in cats for t in terms):
+            return False
+    return True
 
 
 def place_key(p):
@@ -258,7 +282,7 @@ def leads_csv(data):
     email_host columns the job filled, junk emails dropped (also from jobs scraped before a rule was
     added), formulas quoted. A job's rows are already one per place."""
     rows = list(csv.DictReader(io.StringIO(data.decode("utf-8", "replace"), newline="")))
-    cols = LEAD + [c for c in SOCIALS + ["email_host"] if rows and c in rows[0]]
+    cols = LEAD + [c for c in SOCIALS + social_scraper.SOCIAL_DATA_FIELDS + ["email_host"] if rows and c in rows[0]]
     for r in rows:
         r["emails"] = ", ".join(e for e in (r.get("emails") or "").split(", ") if real_email(e))
     return to_csv([{c: csv_safe(r.get(c)) for c in cols} for r in rows], cols)
@@ -799,6 +823,11 @@ class Worker(threading.Thread):
             if self._browser:
                 self._browser.close()
                 self._browser = None
+        sf, cf = d.get("status_filter", "all"), d.get("category_filter", "")
+        if (sf != "all" or cf) and rows and not stop.is_set():
+            before = len(rows)
+            rows[:] = [r for r in rows if matches_filters(r, sf, cf)]
+            self.log(f"job {jid}: filtered {before} -> {len(rows)} places (status={sf}, category={cf or '*'})")
         if stage == "websites" and (d["email"] or d.get("socials")) and rows and not stop.is_set():
             n, unchecked = add_site_data(rows, max(deadline - time.monotonic(), EMAIL_MIN_SECONDS), email=d["email"],
                                          socials=d.get("socials"), verify=d.get("verify_emails"), stop=stop.is_set,
@@ -806,6 +835,9 @@ class Worker(threading.Thread):
             self.log(f"job {jid}: website data for {n}/{sum(1 for r in rows if r['website'])} websites")
             if unchecked and not stop.is_set():
                 notes.append(f"{unchecked} website(s) not checked: ran out of time")
+        if stage == "websites" and d.get("scrape_socials") and rows and not stop.is_set():
+            sn = social_scraper.scrape_social_profiles(rows, stop=stop.is_set)
+            self.log(f"job {jid}: social profile data for {sn}/{len(rows)} places")
         self._running = (None, None)
         if self.stopped.is_set() and self.store.get(jid):  # the engine is exiting: resume on the next start
             if stage != "search":  # rows a pass changed; while searching the CSV is the record already

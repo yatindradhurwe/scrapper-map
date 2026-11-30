@@ -1017,7 +1017,7 @@ class SocialsByDefault(unittest.TestCase):
     def test_on_unless_turned_off(self):
         called, header = self.scrape_with()
         self.assertTrue(called)
-        self.assertEqual(header[-6:], scrape.SOCIAL_FIELDS)
+        self.assertEqual(header[-len(scrape.SOCIAL_FIELDS):], scrape.SOCIAL_FIELDS)
         self.assertEqual(self.scrape_with("--socials"), (called, header))  # the old opt-in still works
         called, header = self.scrape_with("--no-socials")
         self.assertFalse(called)

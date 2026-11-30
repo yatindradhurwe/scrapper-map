@@ -29,7 +29,7 @@ COLUMNS = ["input_id", "link", "title", "category", "address", "open_hours", "po
            "order_online", "menu", "owner", "complete_address", "credit_cards_accepted", "about",
            "user_reviews", "user_reviews_extended", "emails"]
 EXTRA = ["categories"]
-SOCIALS = ["instagram", "facebook", "linkedin", "tiktok", "youtube", "x"]  # the names scripts/scrape.py --socials uses
+SOCIALS = ["instagram", "facebook", "linkedin", "tiktok", "youtube", "x", "whatsapp"]  # the names scripts/scrape.py --socials uses
 LEAD = ["title", "phone", "emails", "website", "category", "address", "review_rating", "review_count"]  # scrape.py's too
 RENAME = {"open_state": "status", "description": "descriptions"}  # details.FIELDS name -> CSV column
 
@@ -279,9 +279,10 @@ class Store:
     database call and every CSV read, append and replace, so a download never meets a half-written
     row or a half-replaced file (Windows cannot replace a file another handle has open)."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, mysql=None):
         os.makedirs(folder, exist_ok=True)
         self.folder = folder
+        self.mysql = mysql
         self.lock = threading.RLock()
         self.db = sqlite3.connect(os.path.join(folder, "jobs.db"), check_same_thread=False)
         with self.lock, self.db:
@@ -305,6 +306,8 @@ class Store:
         with self.lock, self.db:
             self.db.execute("INSERT INTO jobs (id, name, date, status, data, error, progress) "
                             "VALUES (?, ?, ?, 'pending', ?, '', '{}')", (jid, name, utc_now(), json.dumps(data)))
+        if self.mysql:
+            self.mysql.sync_job(self.get(jid))
         return jid
 
     def get(self, jid):
@@ -319,10 +322,14 @@ class Store:
     def update(self, jid, status, error=""):
         with self.lock, self.db:
             self.db.execute("UPDATE jobs SET status = ?, error = ? WHERE id = ?", (status, error[:500], jid))
+        if self.mysql:
+            self.mysql.sync_job(self.get(jid))
 
     def set_progress(self, jid, progress):
         with self.lock, self.db:
             self.db.execute("UPDATE jobs SET progress = ? WHERE id = ?", (json.dumps(progress), jid))
+        if self.mysql:
+            self.mysql.sync_job(self.get(jid))
 
     def claim(self):
         """The oldest pending job, now marked working; None when there is none."""
@@ -333,6 +340,8 @@ class Store:
             self.db.execute("UPDATE jobs SET status = 'working' WHERE id = ?", (r[0],))
         job = self._job(r)
         job["Status"] = "working"
+        if self.mysql:
+            self.mysql.sync_job(job)
         return job
 
     def recover(self, max_resumes=MAX_RESUMES):
@@ -366,6 +375,8 @@ class Store:
                     os.remove(path)
                 except OSError:
                     pass
+        if gone and self.mysql:
+            self.mysql.delete_job(jid)
         return bool(gone)
 
     def import_kit1(self, folder, log=print):
@@ -458,6 +469,8 @@ class Store:
                     with open(path, "r+b") as f:
                         f.truncate(size)
                     raise
+            if rows and self.mysql:
+                self.mysql.sync_leads(jid, rows)
             return os.path.getsize(path)
 
     def cut(self, jid, size):
@@ -483,6 +496,8 @@ class Store:
             with open(tmp, "wb") as f:
                 f.write(to_csv(rows, cols))
             os.replace(tmp, self.csv_path(jid))
+            if rows and self.mysql:
+                self.mysql.sync_leads(jid, rows)
             return os.path.getsize(self.csv_path(jid))
 
     def finish(self, jid, rows, cols, status, error, progress):
@@ -494,7 +509,19 @@ class Store:
             with self.db:
                 self.db.execute("UPDATE jobs SET status = ?, error = ?, progress = ? WHERE id = ?",
                                 (status, error[:500], json.dumps(progress), jid))
+            if self.mysql:
+                self.mysql.sync_job(self.get(jid))
             return True
+
+    def sync_all_to_mysql(self):
+        """Backfill existing local jobs and CSV rows into MySQL."""
+        if not self.mysql or not self.mysql.connected:
+            return
+        for job in self.all():
+            self.mysql.sync_job(job)
+            rows = self.read_rows(job["ID"])
+            if rows:
+                self.mysql.sync_leads(job["ID"], rows)
 
     def read_csv(self, jid):
         with self.lock:
@@ -1126,6 +1153,64 @@ def site_host(url):
     return h[4:] if h.startswith("www.") else h
 
 
+WA_URL_RE = re.compile(
+    r"(?:https?://(?:www\.)?wa\.me/\+?|https?://(?:api|web|www)?\.?whatsapp\.com/[^\s\"'<>]{0,120}?[?&]phone=\+?|whatsapp://[^\s\"'<>]{0,120}?[?&]phone=\+?)(\d[\d\s\-]{6,18}\d)",
+    re.I,
+)
+WA_TEXT_RE = re.compile(r"(?:whatsapp|whats\s*app)\s*[:.\-\u2013]?\s*(\+?\d[\d\s().\-]{6,18}\d)", re.I)
+TEL_HREF_RE = re.compile(r"""href\s*=\s*["']\s*tel:([^"'>\s][^"']{4,30})["']""", re.I)
+TEL_LD_RE = re.compile(r'"telephone"\s*:\s*"([^"]{7,30})"', re.I)
+TEL_PROP_RE = re.compile(r"""itemprop\s*=\s*["']telephone["'][^>]{0,120}>\s*([^<]{7,30})<""", re.I)
+PHONE_TEXT_RE = re.compile(
+    r"(?:phone|ph\.?|tel\.?|telephone|mobile|mob\.?|cell|call(?:\s+us)?|helpline|contact(?:\s+no\.?|\s+number)?)\s*[:.\-\u2013]?\s*(\+?\d[\d\s().\-]{6,20}\d)",
+    re.I,
+)
+
+
+def _valid_phone(raw):
+    """Return cleaned phone string if it has 7-15 plausible digits, else ''."""
+    s = " ".join(html.unescape(raw or "").split()).strip(" .,-:;")
+    digits = re.sub(r"\D", "", s)
+    if not (7 <= len(digits) <= 15) or len(set(digits)) <= 1 or re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    return s
+
+
+def find_whatsapp(text):
+    """First WhatsApp number from wa.me / whatsapp.com links or labeled WhatsApp text."""
+    page = text or ""
+    for m in WA_URL_RE.finditer(page):
+        digits = re.sub(r"\D", "", m.group(1))
+        if 7 <= len(digits) <= 15 and len(set(digits)) > 1:
+            return "+" + digits
+    plain = " ".join(html.unescape(TAG_RE.sub(" ", page[:400_000])).split())
+    for m in WA_TEXT_RE.finditer(plain):
+        s = _valid_phone(m.group(1))
+        if s:
+            return s
+    return ""
+
+
+def find_phone(text):
+    """First phone or mobile number from tel: links, structured data, or labeled page text."""
+    page = text or ""
+    for m in TEL_HREF_RE.finditer(page):
+        s = _valid_phone(re.sub(r"^tel:", "", urllib.parse.unquote(m.group(1)).strip(), flags=re.I))
+        if s:
+            return s
+    for rx in (TEL_LD_RE, TEL_PROP_RE):
+        for m in rx.finditer(page):
+            s = _valid_phone(m.group(1))
+            if s:
+                return s
+    plain = " ".join(html.unescape(TAG_RE.sub(" ", page[:400_000])).split())
+    for m in PHONE_TEXT_RE.finditer(plain):
+        s = _valid_phone(m.group(1))
+        if s:
+            return s
+    return ""
+
+
 def find_socials(text):
     """The first profile link per network on a page, share and login links skipped."""
     out = dict.fromkeys(SOCIALS, "")
@@ -1136,6 +1221,7 @@ def find_socials(text):
                 continue
             out[net] = m.group(0).rstrip("\"'/").replace("\\", "")
             break
+    out["whatsapp"] = find_whatsapp(text)
     return out
 
 
@@ -1195,6 +1281,10 @@ def add_site_data(rows, seconds, email=True, socials=False, verify=False, get=No
         if not owns_site(page, r):
             not_theirs.add(id(r))
             page = ""
+        if page and not r.get("phone"):
+            p = find_phone(page)
+            if p:
+                out["phone"] = p
         if email and not r.get("emails"):
             found = find_emails(page, site_host(r["website"]))
             if verify:

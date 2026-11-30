@@ -459,7 +459,7 @@ SOCIAL_RE = {
     "youtube":   re.compile(r"https?://(?:www\.)?youtube\.com/(?:@|channel/|c/|user/)([A-Za-z0-9_.\-]+)", re.I),
     "x":         re.compile(r"https?://(?:www\.)?(?:twitter|x)\.com/([A-Za-z0-9_]{1,15})\b", re.I),
 }
-SOCIAL_FIELDS = list(SOCIAL_RE)
+SOCIAL_FIELDS = list(SOCIAL_RE) + ["whatsapp"]
 _SKIP_HANDLE = {"", "home", "pages", "people", "help", "about", "policies", "policy",
                 "legal", "tos", "privacy", "settings", "sharer", "tr", "profile.php",
                 "plugins", "dialog", "intent", "login", "share.php", "permalink.php",
@@ -694,6 +694,60 @@ def is_social(url):
     h = _host(url or "")
     return any(h == s or h.endswith("." + s) for s in _SOCIAL_HOSTS)
 
+_WA_URL_RE = re.compile(
+    r"(?:https?://(?:www\.)?wa\.me/\+?|https?://(?:api|web|www)?\.?whatsapp\.com/[^\s\"'<>]{0,120}?[?&]phone=\+?|whatsapp://[^\s\"'<>]{0,120}?[?&]phone=\+?)(\d[\d\s\-]{6,18}\d)",
+    re.I,
+)
+_WA_TEXT_RE = re.compile(r"(?:whatsapp|whats\s*app)\s*[:.\-\u2013]?\s*(\+?\d[\d\s().\-]{6,18}\d)", re.I)
+_TEL_HREF_RE = re.compile(r"""href\s*=\s*["']\s*tel:([^"'>\s][^"']{4,30})["']""", re.I)
+_TEL_LD_RE = re.compile(r'"telephone"\s*:\s*"([^"]{7,30})"', re.I)
+_TEL_PROP_RE = re.compile(r"""itemprop\s*=\s*["']telephone["'][^>]{0,120}>\s*([^<]{7,30})<""", re.I)
+_PHONE_TEXT_RE = re.compile(
+    r"(?:phone|ph\.?|tel\.?|telephone|mobile|mob\.?|cell|call(?:\s+us)?|helpline|contact(?:\s+no\.?|\s+number)?)\s*[:.\-\u2013]?\s*(\+?\d[\d\s().\-]{6,20}\d)",
+    re.I,
+)
+
+def _valid_phone(raw):
+    """Return cleaned phone string if it has 7-15 plausible digits, else ''."""
+    s = " ".join(_html.unescape(raw or "").split()).strip(" .,-:;")
+    digits = re.sub(r"\D", "", s)
+    if not (7 <= len(digits) <= 15) or len(set(digits)) <= 1 or re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    return s
+
+def _find_whatsapp(html):
+    """First WhatsApp number from wa.me / whatsapp.com links or labeled WhatsApp text."""
+    page = html or ""
+    for m in _WA_URL_RE.finditer(page):
+        digits = re.sub(r"\D", "", m.group(1))
+        if 7 <= len(digits) <= 15 and len(set(digits)) > 1:
+            return "+" + digits
+    plain = " ".join(_html.unescape(_TAG_RE.sub(" ", page[:400_000])).split())
+    for m in _WA_TEXT_RE.finditer(plain):
+        s = _valid_phone(m.group(1))
+        if s:
+            return s
+    return ""
+
+def find_phone(html):
+    """First phone or mobile number from tel: links, structured data, or labeled page text."""
+    page = html or ""
+    for m in _TEL_HREF_RE.finditer(page):
+        s = _valid_phone(re.sub(r"^tel:", "", urllib.parse.unquote(m.group(1)).strip(), flags=re.I))
+        if s:
+            return s
+    for rx in (_TEL_LD_RE, _TEL_PROP_RE):
+        for m in rx.finditer(page):
+            s = _valid_phone(m.group(1))
+            if s:
+                return s
+    plain = " ".join(_html.unescape(_TAG_RE.sub(" ", page[:400_000])).split())
+    for m in _PHONE_TEXT_RE.finditer(plain):
+        s = _valid_phone(m.group(1))
+        if s:
+            return s
+    return ""
+
 def _find_socials(html):
     out = {k: "" for k in SOCIAL_FIELDS}
     for plat, rx in SOCIAL_RE.items():
@@ -705,6 +759,7 @@ def _find_socials(html):
                 continue
             out[plat] = m.group(0).rstrip('"\'/').replace("\\", "")
             break
+    out["whatsapp"] = _find_whatsapp(html)
     return out
 
 # A listing's website can be someone else's: Google lists chase.com for a plumber named "Chase LLC".
@@ -768,6 +823,10 @@ def enrich_sites(results, find, fields, label, workers=None, browser_sites=False
         if not owns_site(page, r):
             _NOT_THEIRS.add(r["website"])
             page = ""
+        if page and find is _find_socials and not r.get("phone"):
+            p = find_phone(page)
+            if p:
+                r["phone"] = p
         found = find(page)
         if deep and page and not any(found.values()):
             for u in contact_links(page, r["website"]):
@@ -789,6 +848,10 @@ def enrich_sites(results, find, fields, label, workers=None, browser_sites=False
             _set_fetch_status(r, rendered["status"])
             if owns_site(rendered["html"], r):
                 r.update({k: v for k, v in find(rendered["html"]).items() if v})
+                if find is _find_socials and not r.get("phone"):
+                    p = find_phone(rendered["html"])
+                    if p:
+                        r["phone"] = p
         _each_site([r for r in todo if not any(r.get(k) for k in fields) and r["website"] not in _NOT_THEIRS],
                    retry, "browser " + label, workers=2)
 
@@ -1007,6 +1070,10 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
             r["emails"] = ""
             return
         found = extract_emails(home, site)
+        if not r.get("phone"):
+            p = find_phone(home)
+            if p:
+                r["phone"] = p
         if deep and home and not _own(found, site):
             # The (at most 3) contact pages are fetched at once: one at a time, a slow site's chain set
             # the pace of the whole pass (7.6 s for one site in a benchmark, 2 s for the rest).
@@ -1016,6 +1083,10 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
             for u, html in zip(links, pages):
                 if html:  # a failed fetch is not kept: the socials pass may try the page again
                     _PAGE_SOCIALS[u] = _find_socials(html)
+                    if not r.get("phone"):
+                        p = find_phone(html)
+                        if p:
+                            r["phone"] = p
             for html in pages:  # same result as one at a time: merged in order until an own-domain address
                 if _own(found, site):
                     break
@@ -1033,6 +1104,10 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
             if not owns_site(home, r):
                 return
             found = extract_emails(home, site)
+            if not r.get("phone"):
+                p = find_phone(home)
+                if p:
+                    r["phone"] = p
             if deep and home:
                 for url in contact_links(home, site):
                     if _own(found, site):
@@ -1041,6 +1116,10 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
                     if contact["status"] == "budget_exhausted":
                         _set_fetch_status(r, "budget_exhausted")
                         break
+                    if not r.get("phone"):
+                        p = find_phone(contact["html"])
+                        if p:
+                            r["phone"] = p
                     found = _add_emails(found, contact["html"], site)
             r["emails"] = ", ".join(found)
         _each_site([r for r in todo if not r.get("emails") and r["website"] not in _NOT_THEIRS],

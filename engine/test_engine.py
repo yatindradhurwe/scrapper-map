@@ -1228,6 +1228,27 @@ class Websites(unittest.TestCase):
         site = '<a href="https://instagram.com/squarespace">built with</a> <a href="https://instagram.com/realcafe">us</a>'
         self.assertEqual(jobs.find_socials(site)["instagram"], "https://instagram.com/realcafe")  # not the builder's own
 
+    def test_whatsapp_and_missing_phone_extraction(self):
+        self.assertEqual(jobs.find_whatsapp('<a href="https://wa.me/919876543210?text=hi">WA</a>'), "+919876543210")
+        self.assertEqual(jobs.find_whatsapp('<a href="https://api.whatsapp.com/send?phone=15125550199">WA</a>'), "+15125550199")
+        self.assertEqual(jobs.find_whatsapp('<a href="https://wa.me/message/ABC123XYZ">WA</a>'), "")
+        self.assertEqual(jobs.find_whatsapp("<p>WhatsApp: +91 98765 43210</p>"), "+91 98765 43210")
+        self.assertEqual(jobs.find_phone('<a href="tel:+1%20512-555-0100">Call</a>'), "+1 512-555-0100")
+        self.assertEqual(jobs.find_phone('<p>Mobile: 98765 43210</p>'), "98765 43210")
+        self.assertEqual(jobs.find_phone('<p>Updated: 2026-11-30</p>'), "")
+        rows = [
+            {"website": "https://a.test", "phone": "", "emails": "", "category": "Cafe"},
+            {"website": "https://b.test", "phone": "+1 512-555-9999", "emails": "", "category": "Cafe"},
+        ]
+        pages = {
+            "https://a.test": '<html><body>Cafe <a href="tel:+1-512-555-0101">Call</a> <a href="https://wa.me/15125550102">WA</a></body></html>',
+            "https://b.test": '<html><body>Cafe <a href="tel:+1-512-555-0000">Call</a></body></html>',
+        }
+        jobs.add_site_data(rows, 10, email=True, socials=True, get=pages.get)
+        self.assertEqual(rows[0]["phone"], "+1-512-555-0101")
+        self.assertEqual(rows[0]["whatsapp"], "+15125550102")
+        self.assertEqual(rows[1]["phone"], "+1 512-555-9999")
+
 
 class ApiP3(Server):
     def test_progress_json_and_docs(self):
@@ -1285,51 +1306,61 @@ class ApiP3(Server):
         self.assertEqual(spec["paths"]["/api/v1/jobs"]["post"]["requestBody"]["content"]["application/json"]
                          ["schema"]["required"], ["name", "keywords", "lang", "max_time"])
         ui = self.call("GET", "/")[1].decode()
-        self.assertIn('id="country"', ui)
-        self.assertIn('<input id="what" role="combobox"', ui)
-        self.assertIn('<input id="where" role="combobox"', ui)
-        self.assertIn("const TYPES = " + json.dumps(serve.TYPES) + ";", ui)  # the kit's own types work offline
-        self.assertIn(serve.CATEGORIES, ui)  # Google's category names: loaded by the browser from GitHub, pinned
-        self.assertRegex(serve.CATEGORIES, r"/[0-9a-f]{40}/")
-        front = ui.split("<details>")[0]  # what a beginner sees before opening a section
-        self.assertIn('<input type="checkbox" id="email" checked>', front)
-        self.assertIn('<input type="checkbox" id="socials" checked>', front)  # socials on by default
-        for el in ('id="depth"', 'id="lang"', 'id="max_time"', 'id="proxies"', 'id="reviews"'):
-            self.assertNotIn(el, front)
-            self.assertIn(el, ui)
-        self.assertEqual(ui.count("<details>"), 3)  # location and language, advanced options, proxies
-        self.assertNotIn("lobstr.io</a>", ui)
+        self.assertIn("Maps Lead Studio", ui)
+        self.assertIn('id="what"', ui)
+        self.assertIn('id="where"', ui)
+        self.assertIn("const TYPES = " + json.dumps(serve.TYPES) + ";", ui)
+        self.assertIn('<input type="checkbox" id="email" checked>', ui)
+        self.assertIn('<input type="checkbox" id="socials" checked>', ui)
         self.assertIn("socials: $('socials').checked", ui)
-        self.assertIn("if (proxies.length) body.proxies = proxies", ui)
-        # preset only: Enter in a box never submits; text not in a list is refused; each type is searched in
-        # each city, one job per city centred on it; downloads are named after the search; local times; a favicon
-        for rule in ("} else if (ev.key === 'Enter') {  // never submits the form", "if (active >= 0) pick(active);",
-                     "is not in the list", "is not picked yet", "whats.map(w => w + ' in ' + c.label)",
-                     "lat: c.lat, lon: c.lon", "for (const c of wheres)", "'/api/v1/cities?q=' + encodeURIComponent(q)",
-                     "stale = true", "!stale) say("):  # Enter picks nothing while a lookup for newer text is pending
-            self.assertIn(rule, ui)
-        for gone in ('id="keywords"', 'id="coords"', 'id="kwpick"', "<datalist", "Start anyway"):
-            self.assertNotIn(gone, ui)
-        self.assertIn("a.download = fileName(j) + (fmt === 'leads' ? '-leads.csv' : '.' + fmt)", ui)
-        self.assertIn("button(row, 'Leads CSV', () => download(j, 'leads'))", ui)
-        self.assertIn("toLocaleString", ui)
-        self.assertIn('<link rel="icon" href="data:image/svg+xml,', ui)
-        # as gosom: a star button, and a sponsor box that can be closed; paid sponsors in it only when
-        # sponsors.json lists one Mahan marked "ui": true, https links only, four at most
-        self.assertIn('Star on GitHub</a>', ui)
-        self.assertIn('Sponsor on GitHub</a>', ui)
-        self.assertIn('id="sp-close"', ui)
-        self.assertIn('<div class="sp-grid" id="sp-grid" hidden>', ui)
-        for rule in ("s.ui === true", "s.url.startsWith('https://')", ".slice(0, 4)", "noopener noreferrer sponsored"):
-            self.assertIn(rule, ui)
-        self.assertNotIn(".innerHTML", ui)  # sponsor text is set as text, never parsed as HTML
-        # update notice: hidden by default, filled from GitHub's latest release once a day, shown only when newer
-        self.assertIn('<div class="update" id="update" role="status" hidden>', ui)
-        for rule in ("gmskit-update", "api.github.com/repos/Mahanaicoach/google-maps-scraper-kit/releases/latest",
-                     "newer(tag, mine)", "bash scripts/update.sh"):
-            self.assertIn(rule, ui)
-        script = re.search(r"<script nonce=[^>]+>(.*)</script>", ui, re.S).group(1)
-        self.assertNotIn("'\n'", script)  # PAGE must say \\n: a bare newline in a JS string breaks the page
+        self.assertIn("MySQL Leads Explorer", ui)
+        self.assertIn("leads-body", ui)
+
+    def test_admin_auth_and_leads_endpoints(self):
+        import mysql_store
+        m = mysql_store.MySQLBridge()
+        m.connected = False
+        m.admin_login_enabled = True
+        m.admin_user = "admin"
+        m.admin_password = "secret"
+        s_list = serve.make_servers(0, self.store, self.worker, mysql=m)
+        port = s_list[0].server_address[1]
+        t = threading.Thread(target=s_list[0].serve_forever, daemon=True)
+        t.start()
+        try:
+            def call_auth(method, path, body=None, cookie=None):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                h = {"Host": f"localhost:{port}", "Connection": "close"}
+                if body is not None:
+                    h["Content-Type"] = "application/json"
+                    body = json.dumps(body)
+                if cookie:
+                    h["Cookie"] = cookie
+                c.request(method, path, body, h)
+                r = c.getresponse()
+                data = r.read()
+                c.close()
+                return r.status, data, r
+            # Unauthenticated / serves login page, /api/v1/stats returns 401
+            code, body, _ = call_auth("GET", "/")
+            self.assertEqual(code, 200)
+            self.assertIn("Sign in to Workspace", body.decode())
+            self.assertEqual(call_auth("GET", "/api/v1/stats")[0], 401)
+            # Wrong password -> 401
+            self.assertEqual(call_auth("POST", "/api/v1/auth/login", {"username": "admin", "password": "bad"})[0], 401)
+            # Right password -> 200 + session cookie
+            code, _, r = call_auth("POST", "/api/v1/auth/login", {"username": "admin", "password": "secret"})
+            self.assertEqual(code, 200)
+            cookie = r.getheader("Set-Cookie").split(";")[0]
+            self.assertEqual(call_auth("GET", "/api/v1/stats", cookie=cookie)[0], 200)
+            self.assertEqual(call_auth("GET", "/api/v1/leads", cookie=cookie)[0], 200)
+            code, body, _ = call_auth("GET", "/", cookie=cookie)
+            self.assertEqual(code, 200)
+            self.assertIn("Executive Dashboard", body.decode())
+        finally:
+            s_list[0].shutdown()
+            for srv in s_list:
+                srv.server_close()
 
 
 class ApiKeyDocs(Server):

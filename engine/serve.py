@@ -20,7 +20,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import browser, jobs  # noqa: E402
+import browser, jobs, mysql_store, ui  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):  # ✓ and accented names on a Windows cp1252 console
     try:
@@ -179,7 +179,7 @@ JOB_PROPS = {
                                                        "drop domains that do not exist, add email_host"},
     "browser_sites": {"type": "boolean", "description": "optional Playwright retry when HTTP finds no email or social links; adds website_fetch_status"},
     "socials": {"type": "boolean", "description": "visit each website's homepage for Instagram, Facebook, LinkedIn, "
-                                                 "TikTok, YouTube and X links"},
+                                                 "TikTok, YouTube, X and WhatsApp links/numbers"},
     "reviews_max": {"type": "integer", "description": "0-5 reviews per place from its panel, one page load per place (headless supported)"},
     "proxies": {"type": "array", "items": {"type": "string"},
                 "description": "http(s)://[user:pass@]host:port or socks5://host:port; one per keyword in turn, "
@@ -423,7 +423,7 @@ progress {{ display: block; width: 100%; max-width: 200px; height: 6px; margin-t
     </div>
     <div id="socials-help" class="info-note" popover role="note" aria-label="Social account collection">
       <strong>Social accounts</strong>
-      <p>Finds Instagram, Facebook, LinkedIn, TikTok, YouTube and X profile links on each business website.</p>
+      <p>Finds Instagram, Facebook, LinkedIn, TikTok, YouTube, X and WhatsApp profile links/numbers on each business website.</p>
       <p>Website checks may slow the scrape compared with collecting Maps listings alone. Pages already fetched for emails are reused.</p>
       <p>Turn this option off when you do not need social accounts.</p>
     </div>
@@ -741,11 +741,67 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(403, "requests from other websites are refused")
             return False
         key, path = self.server.api_key, self.path.split("?")[0]
-        if key and path not in ("/", "/api/docs", "/api/openapi.json") and not hmac.compare_digest(
+        if key and path not in ("/", "/login", "/api/docs", "/api/openapi.json", "/api/v1/auth/login", "/api/v1/auth/logout") and not hmac.compare_digest(
                 self.headers.get("X-API-Key", "").encode("latin-1", "replace"), key.encode()):  # headers arrive as latin-1
             self.fail(401, "missing or wrong X-API-Key")
             return False
         return True
+
+    def _session_token(self):
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "gms_session":
+                return urllib.parse.unquote(v)
+        return ""
+
+    def _admin_user(self):
+        mysql = getattr(self.server, "mysql", None)
+        if not mysql or not mysql.admin_login_enabled:
+            return "admin"
+        return mysql.verify_session(self._session_token())
+
+    def _require_admin(self):
+        mysql = getattr(self.server, "mysql", None)
+        if not mysql or not mysql.admin_login_enabled:
+            return True
+        if self._admin_user():
+            return True
+        self.fail(401, "admin login required")
+        return False
+
+    def _local_stats_and_leads(self, q="", job_id="", has_phone=False, has_whatsapp=False, has_email=False, limit=50, offset=0):
+        store = self.server.store
+        all_jobs = store.all()
+        rows = []
+        for j in all_jobs:
+            if job_id and j["ID"] != job_id:
+                continue
+            for r in store.read_rows(j["ID"]):
+                r_copy = dict(r)
+                r_copy["job_id"] = j["ID"]
+                rows.append(r_copy)
+        stats = {
+            "total_leads": len(rows),
+            "with_phone": sum(1 for r in rows if r.get("phone")),
+            "with_whatsapp": sum(1 for r in rows if r.get("whatsapp")),
+            "with_email": sum(1 for r in rows if r.get("emails")),
+            "total_jobs": len(all_jobs),
+            "source": "sqlite",
+        }
+        ql = q.lower()
+        filtered = []
+        for r in reversed(rows):
+            if has_phone and not r.get("phone"):
+                continue
+            if has_whatsapp and not r.get("whatsapp"):
+                continue
+            if has_email and not r.get("emails"):
+                continue
+            if ql and not any(ql in (r.get(k) or "").lower() for k in ("title", "category", "address", "phone", "whatsapp", "emails")):
+                continue
+            filtered.append(r)
+        return stats, {"total": len(filtered), "items": filtered[offset:offset + limit], "source": "sqlite"}
 
     def body(self):
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
@@ -789,6 +845,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         path, _, query = self.path.partition("?")
         store = self.server.store
+        mysql = getattr(self.server, "mysql", None)
+        if path == "/api/v1/auth/me":
+            if not self._require_admin():
+                return
+            return self.reply(200, {"username": self._admin_user(), "mysql": mysql.status() if mysql else None})
+        if path == "/api/v1/stats":
+            if not self._require_admin():
+                return
+            st = mysql.stats() if mysql else None
+            if st is None:
+                st, _ = self._local_stats_and_leads()
+            return self.reply(200, st)
+        if path == "/api/v1/leads":
+            if not self._require_admin():
+                return
+            qs = urllib.parse.parse_qs(query)
+            q = (qs.get("q", [""])[0] or "").strip()
+            job_id = (qs.get("job_id", [""])[0] or "").strip()
+            has_phone = qs.get("has_phone", ["0"])[0] == "1"
+            has_whatsapp = qs.get("has_whatsapp", ["0"])[0] == "1"
+            has_email = qs.get("has_email", ["0"])[0] == "1"
+            try:
+                limit = max(1, min(200, int(qs.get("limit", ["50"])[0])))
+                offset = max(0, int(qs.get("offset", ["0"])[0]))
+            except ValueError:
+                limit, offset = 50, 0
+            res = mysql.query_leads(q, job_id, has_phone, has_whatsapp, has_email, limit, offset) if mysql else None
+            if res is None:
+                _, res = self._local_stats_and_leads(q, job_id, has_phone, has_whatsapp, has_email, limit, offset)
+            return self.reply(200, res)
         if path == "/api/v1/jobs":  # null when empty, as before: the docs' health check
             return self.reply(200, [jobs.public(j) for j in store.all()] or None)
         m = JOB_PATH.match(path)
@@ -808,14 +894,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, find_cities(urllib.parse.parse_qs(query).get("q", [""])[0][:100]))
         if path == "/api/openapi.json":
             return self.reply(200, OPENAPI)
-        if path == "/":
+        if path in ("/", "/login"):
             nonce = secrets.token_urlsafe(16)
             csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                    "connect-src 'self' https://raw.githubusercontent.com https://api.github.com; img-src 'self' data:; "
                    "form-action 'self'; base-uri 'none'; "
                    "frame-ancestors 'none'")
-            page = PAGE.format(nonce=nonce, version=VERSION, repo=REPO, sponsors=SPONSORS, releases=RELEASES, types=TYPES_JS,
-                               categories=CATEGORIES).encode()
+            if path == "/login" or (mysql and mysql.admin_login_enabled and not self._admin_user()):
+                ms = mysql.status() if mysql else {"connected": False}
+                page = ui.LOGIN_PAGE.format(
+                    nonce=nonce,
+                    version=VERSION,
+                    mysql_cls="ok" if ms.get("connected") else "warn",
+                    mysql_label=f"MySQL: {ms.get('database')}" if ms.get("connected") else "MySQL: Not Connected",
+                ).encode()
+                return self.reply(200, page, "text/html; charset=utf-8", [("Content-Security-Policy", csp)])
+            page = ui.DASHBOARD_PAGE.format(nonce=nonce, version=VERSION, repo=REPO, sponsors=SPONSORS,
+                                            releases=RELEASES, types=TYPES_JS, categories=CATEGORIES).encode()
             return self.reply(200, page, "text/html; charset=utf-8", [("Content-Security-Policy", csp)])
         self.fail(404, "not found")
 
@@ -824,7 +919,36 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guard():
             return
-        if self.path.split("?")[0] != "/api/v1/jobs":
+        path = self.path.split("?")[0]
+        mysql = getattr(self.server, "mysql", None)
+        if path == "/api/v1/auth/login":
+            body = self.body()
+            if body is _REPLIED or not isinstance(body, dict):
+                return self.fail(400, "invalid login payload") if body is not _REPLIED else None
+            username = str(body.get("username") or "").strip()
+            password = str(body.get("password") or "")
+            if mysql and mysql.verify_admin(username, password):
+                tok = mysql.create_session(username)
+                return self.reply(200, {"ok": True, "username": username}, headers=[
+                    ("Set-Cookie", f"gms_session={urllib.parse.quote(tok)}; Path=/; HttpOnly; SameSite=Strict")
+                ])
+            return self.fail(401, "Invalid username or password")
+        if path == "/api/v1/auth/logout":
+            if mysql:
+                mysql.delete_session(self._session_token())
+            return self.reply(200, {"ok": True}, headers=[
+                ("Set-Cookie", "gms_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")
+            ])
+        if path == "/api/v1/mysql/reconnect":
+            if not self._require_admin():
+                return
+            if mysql:
+                ok = mysql.reload_env_and_connect()
+                if ok:
+                    self.server.store.sync_all_to_mysql()
+                return self.reply(200, {"ok": ok, "mysql": mysql.status()})
+            return self.reply(200, {"ok": False, "mysql": None})
+        if path != "/api/v1/jobs":
             return self.fail(404, "not found")
         body = self.body()
         if body is _REPLIED:
@@ -904,7 +1028,7 @@ def in_container():
     return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
 
 
-def make_servers(port, store, worker, api_key="", host="127.0.0.1"):
+def make_servers(port, store, worker, api_key="", host="127.0.0.1", mysql=None):
     """The server on host:port. On 127.0.0.1 also one on [::1]:port when this machine has IPv6
     loopback (Windows tries ::1 first for "localhost" and waits ~2 s before falling back)."""
     if port and port_taken(port):
@@ -916,7 +1040,7 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1"):
         except OSError:
             pass
     for s in servers:
-        s.store, s.worker, s.api_key = store, worker, api_key
+        s.store, s.worker, s.api_key, s.mysql = store, worker, api_key, mysql
     return servers
 
 
@@ -945,11 +1069,17 @@ def main():
     except OSError as e:
         sys.exit(f"✗ Another engine already uses {a.data}: {e}. Stop it first (python3 scripts/engine.py stop, "
                  "or docker compose stop).")
-    store = jobs.Store(a.data)
+    mysql = mysql_store.MySQLBridge()
+    store = jobs.Store(a.data, mysql=mysql)
+    if mysql.connected:
+        store.sync_all_to_mysql()
+        log(f"mysql connected: {mysql.user}@{mysql.host}:{mysql.port}/{mysql.database}")
+    else:
+        log(f"mysql not connected ({mysql.last_error}); running with local sqlite/csv")
     headless = env["SCRAPER_HEADLESS"].strip().lower() not in ("0", "false", "no", "off")
     worker = jobs.Worker(store, log, headless=headless)
     try:
-        servers = make_servers(port, store, worker, env["SCRAPER_API_KEY"], a.host)
+        servers = make_servers(port, store, worker, env["SCRAPER_API_KEY"], a.host, mysql=mysql)
     except OSError as e:
         sys.exit(f"✗ Cannot listen on {a.host}:{port}: {e}")
     # Only now: an engine that cannot bind (another one runs on this data) must not touch its jobs.
